@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use axum::Json;
 use axum::Router;
@@ -141,6 +141,8 @@ pub fn router(slot: Arc<Slot>) -> Router {
         .route("/api/delete", delete(delete_model))
         .route("/api/chat", post(ollama_chat))
         .route("/api/generate", post(ollama_generate))
+        .route("/api/embed", post(ollama_embed))
+        .route("/api/embeddings", post(ollama_embeddings))
         .with_state(state)
         .layer(middleware::from_fn(meter_http))
 }
@@ -193,6 +195,8 @@ fn route_label(path: &str) -> &'static str {
         "/api/delete" => "/api/delete",
         "/api/chat" => "/api/chat",
         "/api/generate" => "/api/generate",
+        "/api/embed" => "/api/embed",
+        "/api/embeddings" => "/api/embeddings",
         _ => "unmatched",
     }
 }
@@ -357,7 +361,18 @@ fn model_info(metadata: &gguf::Metadata, context_length: Option<u64>) -> serde_j
     serde_json::Value::Object(info)
 }
 
-fn capabilities(model: &Model) -> Vec<&'static str> {
+/// GGUF architectures that extract features instead of predicting tokens; a client decides what
+/// to do with the model from this, not from the endpoint it happens to call.
+const EMBEDDING_ARCHES: &[&str] = &["gemma-embedding2"];
+
+fn capabilities(model: &Model, metadata: &gguf::Metadata) -> Vec<&'static str> {
+    if metadata
+        .architecture
+        .as_deref()
+        .is_some_and(|arch| EMBEDDING_ARCHES.contains(&arch))
+    {
+        return vec!["embedding"];
+    }
     let mut capabilities = vec!["completion"];
     if model.reasoning == Some(true) {
         capabilities.push("thinking");
@@ -440,7 +455,7 @@ async fn show(
         "template": "",
         "details": details(&metadata),
         "model_info": model_info(&metadata, context_length),
-        "capabilities": capabilities(&model),
+        "capabilities": capabilities(&model, &metadata),
         "modified_at": OffsetDateTime::from(
             tokio::fs::metadata(&model.source)
                 .await
@@ -860,6 +875,216 @@ async fn ollama_generate(
 enum OllamaInput {
     Chat(Vec<serde_json::Value>),
     Completion(String),
+}
+
+#[derive(Deserialize)]
+struct OllamaEmbedRequest {
+    model: Option<String>,
+    /// A string, a list of strings, or Ollama's `{ "text": … }` entries.
+    input: serde_json::Value,
+    /// Matryoshka truncation, which infr applies and renormalizes.
+    #[serde(default)]
+    dimensions: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct OllamaEmbeddingRequest {
+    model: Option<String>,
+    prompt: Option<String>,
+}
+
+async fn ollama_embed(
+    State(state): State<AppState>,
+    Json(request): Json<OllamaEmbedRequest>,
+) -> Result<Response, OllamaError> {
+    let id = request
+        .model
+        .ok_or_else(|| OllamaError::bad_request("model is required"))?;
+    let texts = embed_texts(&request.input)?;
+    let reply = embed(&state, &id, texts, request.dimensions, "/api/embed").await?;
+    Ok(Json(json!({
+        "model": reply.model,
+        "embeddings": reply.vectors,
+        "total_duration": reply.elapsed.as_nanos() as u64,
+        "prompt_eval_count": reply.prompt_tokens,
+    }))
+    .into_response())
+}
+
+/// Ollama's original single-prompt endpoint, still what a few clients call.
+async fn ollama_embeddings(
+    State(state): State<AppState>,
+    Json(request): Json<OllamaEmbeddingRequest>,
+) -> Result<Response, OllamaError> {
+    let id = request
+        .model
+        .ok_or_else(|| OllamaError::bad_request("model is required"))?;
+    let prompt = request
+        .prompt
+        .filter(|prompt| !prompt.is_empty())
+        .ok_or_else(|| OllamaError::bad_request("prompt is required"))?;
+    let mut reply = embed(&state, &id, vec![prompt], None, "/api/embeddings").await?;
+    let embedding = reply.vectors.pop().unwrap_or_default();
+    Ok(Json(json!({ "embedding": embedding })).into_response())
+}
+
+/// Ollama's `input`: a string, a list of strings, or `{ "text": … }` entries. Image and audio
+/// entries have no counterpart in infr's endpoint, which embeds text only.
+fn embed_texts(input: &serde_json::Value) -> Result<Vec<String>, OllamaError> {
+    let one = |value: &serde_json::Value| match value {
+        serde_json::Value::String(text) => Ok(text.clone()),
+        serde_json::Value::Object(object) => match object.get("text") {
+            Some(serde_json::Value::String(text)) => Ok(text.clone()),
+            _ => Err(OllamaError::bad_request(
+                "input: only text can be embedded; image and audio entries are not served",
+            )),
+        },
+        _ => Err(OllamaError::bad_request(
+            "input: expected a string or a list of strings",
+        )),
+    };
+    match input {
+        serde_json::Value::Array(items) if items.is_empty() => {
+            Err(OllamaError::bad_request("input: the list is empty"))
+        }
+        serde_json::Value::Array(items) => items.iter().map(one).collect(),
+        value => Ok(vec![one(value)?]),
+    }
+}
+
+/// One embedding reply, already reshaped into what both Ollama endpoints report.
+struct Embeddings {
+    model: String,
+    vectors: Vec<Vec<f32>>,
+    prompt_tokens: u64,
+    elapsed: Duration,
+}
+
+/// Translate an Ollama embeddings call into the instance's `/v1/embeddings` and read the vectors
+/// back. `truncate`, `options` and `keep_alive` are accepted and have no effect: infr sizes the
+/// forward to the input it is given, and the proxy owns the model's residency.
+async fn embed(
+    state: &AppState,
+    id: &str,
+    texts: Vec<String>,
+    dimensions: Option<u64>,
+    endpoint: &'static str,
+) -> Result<Embeddings, OllamaError> {
+    let model = state
+        .slot
+        .model(id)
+        .await
+        .map_err(|err| OllamaError::from_slot(err, id))?;
+    let count = texts.len();
+    let mut body = json!({ "model": model.id, "input": texts });
+    if let Some(dimensions) = dimensions {
+        body["dimensions"] = json!(dimensions);
+    }
+    let request_bytes = serde_json::to_vec(&body)
+        .map(|bytes| bytes.len() as u64)
+        .unwrap_or(0);
+    let started = Instant::now();
+
+    let mut meter = RequestMeter::start(&model.id, endpoint, false, request_bytes);
+    let queue_span = tracing::info_span!(parent: meter.span(), "model.queue", model = %model.id);
+    let (running, lease) = state
+        .slot
+        .acquire_model(&model.id)
+        .instrument(queue_span)
+        .await
+        .map_err(|err| {
+            let err = OllamaError::from_slot(err, &model.id);
+            meter.set_status(err.status);
+            err
+        })?;
+    meter.mark_acquired();
+
+    let client = state
+        .unix_client(&running.socket)
+        .await
+        .map_err(|err| OllamaError::backend(format!("connect to {}: {err}", running.id)))?;
+    let upstream_span = tracing::info_span!(
+        parent: meter.span(),
+        "infr.upstream",
+        "otel.kind" = "client",
+        "http.request.method" = "POST",
+        "server.address" = %running.socket.display(),
+        "network.transport" = "unix",
+        "http.response.status_code" = tracing::field::Empty,
+    );
+    let upstream = match client
+        .post("http://localhost/v1/embeddings")
+        .json(&body)
+        .send()
+        .instrument(upstream_span.clone())
+        .await
+    {
+        Ok(upstream) => upstream,
+        Err(err) => {
+            meter.set_status(StatusCode::BAD_GATEWAY);
+            return Err(OllamaError::backend(format!("forward to {id}: {err}")));
+        }
+    };
+    let status = upstream.status();
+    upstream_span.record("http.response.status_code", i64::from(status.as_u16()));
+    if !status.is_success() {
+        let text = upstream.text().await.unwrap_or_default();
+        let err = OllamaError::backend_answer(&running.id, status, &text);
+        meter.set_status(err.status);
+        return Err(err);
+    }
+
+    let bytes = match upstream.bytes().instrument(upstream_span).await {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            meter.set_status(StatusCode::BAD_GATEWAY);
+            return Err(OllamaError::backend(format!("read {id} reply: {err}")));
+        }
+    };
+    let reply: serde_json::Value = match serde_json::from_slice(&bytes) {
+        Ok(reply) => reply,
+        Err(err) => {
+            meter.set_status(StatusCode::BAD_GATEWAY);
+            return Err(OllamaError::backend(format!("read {id} reply: {err}")));
+        }
+    };
+    let rows = reply["data"].as_array().filter(|rows| rows.len() == count);
+    let Some(rows) = rows else {
+        meter.set_status(StatusCode::BAD_GATEWAY);
+        return Err(OllamaError::backend(format!(
+            "{id} answered {} embeddings for {count} inputs",
+            reply["data"].as_array().map_or(0, Vec::len)
+        )));
+    };
+    let mut vectors = Vec::with_capacity(count);
+    for row in rows {
+        match serde_json::from_value::<Vec<f32>>(row["embedding"].clone()) {
+            Ok(vector) => vectors.push(vector),
+            Err(err) => {
+                meter.set_status(StatusCode::BAD_GATEWAY);
+                return Err(OllamaError::backend(format!("read {id} reply: {err}")));
+            }
+        }
+    }
+
+    let prompt_tokens = Usage::from_json(&reply).map_or(0, |usage| usage.prompt);
+    meter.observe_event(&reply);
+    meter.add_response_bytes(bytes.len() as u64);
+    drop(lease);
+    meter.finish();
+    tracing::debug!(
+        model = %running.id,
+        inputs = vectors.len(),
+        prompt_tokens,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "embed: served"
+    );
+    Ok(Embeddings {
+        model: running.id,
+        vectors,
+        prompt_tokens,
+        elapsed: started.elapsed(),
+    })
 }
 
 async fn run_ollama(
@@ -1395,6 +1620,36 @@ impl OllamaError {
         }
     }
 
+    /// A refusal the caller caused keeps its 4xx and its wording; anything else is this proxy's
+    /// fault as far as the client is concerned. infr answers in OpenAI's shape, so the nested
+    /// message is lifted out for callers that just print `error`.
+    fn backend_answer(id: &str, status: StatusCode, body: &str) -> Self {
+        // An instance serves one model and never misspells its own paths, so a 404 here is an infr
+        // that predates the route.
+        if status == StatusCode::NOT_FOUND {
+            return Self::backend(format!("{id} does not serve /v1/embeddings"));
+        }
+        let message = serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .and_then(|value| match value.get("error") {
+                Some(serde_json::Value::String(message)) => Some(message.clone()),
+                Some(error) => error
+                    .get("message")
+                    .and_then(|m| m.as_str())
+                    .map(str::to_owned),
+                None => None,
+            })
+            .unwrap_or_else(|| body.trim().to_owned());
+        Self {
+            status: if status.is_client_error() {
+                status
+            } else {
+                StatusCode::BAD_GATEWAY
+            },
+            message,
+        }
+    }
+
     fn from_slot(err: SlotError, id: &str) -> Self {
         match err {
             SlotError::UnknownModel => Self::not_found(id),
@@ -1864,6 +2119,99 @@ mod tests {
             );
             assert!(body.get("prompt").is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn ollama_embed_translates_to_the_openai_embeddings_route() {
+        let captured = Arc::new(std::sync::Mutex::new(None));
+        let recorder = Arc::clone(&captured);
+        let proxy = Proxy::start(Router::new().route(
+            "/v1/embeddings",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let recorder = Arc::clone(&recorder);
+                async move {
+                    *recorder.lock().unwrap() = Some(body);
+                    Json(json!({
+                        "object": "list",
+                        "data": [
+                            { "object": "embedding", "index": 0, "embedding": [0.5, 0.5] },
+                            { "object": "embedding", "index": 1, "embedding": [0.25, 0.75] },
+                        ],
+                        "model": "test:model",
+                        "usage": { "prompt_tokens": 7, "total_tokens": 7 },
+                    }))
+                }
+            }),
+        ))
+        .await;
+
+        let reply: serde_json::Value = reqwest::Client::new()
+            .post(format!("http://{}/api/embed", proxy.addr))
+            .json(&json!({
+                "model": "test:model",
+                "input": ["first", { "text": "second" }],
+                "dimensions": 2,
+                "truncate": false,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(reply["embeddings"], json!([[0.5, 0.5], [0.25, 0.75]]));
+        assert_eq!(reply["prompt_eval_count"], 7);
+        assert!(reply["total_duration"].as_u64().is_some());
+
+        let forwarded = captured.lock().unwrap().clone().unwrap();
+        assert_eq!(forwarded["input"], json!(["first", "second"]));
+        assert_eq!(forwarded["dimensions"], 2);
+    }
+
+    #[tokio::test]
+    async fn ollama_embeddings_answers_a_single_vector() {
+        let proxy = Proxy::start(Router::new().route(
+            "/v1/embeddings",
+            post(|| async {
+                Json(json!({
+                    "object": "list",
+                    "data": [{ "object": "embedding", "index": 0, "embedding": [1.0, 0.0] }],
+                    "model": "test:model",
+                    "usage": { "prompt_tokens": 2, "total_tokens": 2 },
+                }))
+            }),
+        ))
+        .await;
+
+        let reply: serde_json::Value = reqwest::Client::new()
+            .post(format!("http://{}/api/embeddings", proxy.addr))
+            .json(&json!({ "model": "test:model", "prompt": "hello" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(reply, json!({ "embedding": [1.0, 0.0] }));
+    }
+
+    #[tokio::test]
+    async fn an_embedding_model_advertises_only_the_embedding_capability() {
+        use crate::gguf::test_support::{Value, gguf};
+
+        let source = gguf(&[("general.architecture", Value::Str("gemma-embedding2"))]);
+        let proxy = Proxy::start_with_source(Router::new(), &source).await;
+
+        let show: serde_json::Value = reqwest::Client::new()
+            .post(format!("http://{}/api/show", proxy.addr))
+            .json(&json!({ "model": "test:model" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(show["capabilities"], json!(["embedding"]));
     }
 
     #[tokio::test]

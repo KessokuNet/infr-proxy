@@ -694,6 +694,7 @@ fn operation_name(endpoint: &str) -> &'static str {
     match endpoint {
         "/v1/chat/completions" | "/api/chat" => "chat",
         "/v1/completions" | "/api/generate" => "text_completion",
+        "/v1/embeddings" | "/api/embed" | "/api/embeddings" => "embeddings",
         _ => "inference",
     }
 }

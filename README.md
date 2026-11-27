@@ -129,7 +129,7 @@ cap can still fail to load once the KV cache is added.
 Implemented: `HEAD /` (the CLI's connectivity probe), `GET /api/version`,
 `GET /api/tags`, `GET /api/ps`, `POST /api/show`, `POST /api/pull` (NDJSON
 progress), `DELETE /api/delete`, `POST /api/chat`, `POST /api/generate`,
-`GET /v1/models`,
+`POST /api/embed`, `POST /api/embeddings`, `GET /v1/models`,
 `POST /v1/chat/completions` (JSON and SSE passthrough),
 `POST /v1/completions` (passthrough), `POST /v1/embeddings` (passthrough), and
 `GET /registry/model-path`.
@@ -156,7 +156,21 @@ vision = false          # only when the backend accepts images
 ```
 
 `reasoning` and `vision` map to Ollama's `thinking` and `vision` capabilities;
-both default to unset, so no capability is claimed without evidence.
+both default to unset, so no capability is claimed without evidence. A model
+whose GGUF says `general.architecture = "gemma-embedding2"` reports the
+`embedding` capability instead of `completion`, because a feature extractor
+cannot answer `/api/chat` and a client that saw `completion` would try.
+
+`/api/embed` and the superseded `/api/embeddings` are translated into the
+instance's `POST /v1/embeddings` and the vectors are read back out: `input`
+accepts a string, a list of strings, or Ollama's `{ "text": … }` entries (image
+and audio entries are refused, since infr's endpoint embeds text), `dimensions`
+is Matryoshka truncation and goes straight through, and the reply is Ollama's
+`embeddings` array with `prompt_eval_count` and a measured `total_duration`.
+`truncate`, `options` and `keep_alive` are accepted and have no effect: infr
+sizes the forward to the input it is handed rather than cutting it to a window,
+and model residency belongs to this proxy rather than to a per-request timer.
+`/v1/embeddings` itself is a plain passthrough for OpenAI clients.
 
 The Ollama chat paths translate infr's OpenAI SSE into Ollama's NDJSON, so
 `ollama run` streams through the proxy exactly as it would against Ollama.
