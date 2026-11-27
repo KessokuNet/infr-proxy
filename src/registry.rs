@@ -163,6 +163,9 @@ pub struct Layer {
 #[derive(Debug, Deserialize)]
 pub struct ManifestRef {
     pub digest: String,
+    /// `gguf` or `safetensors`; a list may carry an MLX variant beside the one infr loads.
+    #[serde(default)]
+    pub format: Option<String>,
 }
 
 impl Manifest {
@@ -184,6 +187,22 @@ impl Manifest {
             .iter()
             .find(|layer| layer.media_type == MODEL_LAYER)
             .ok_or_else(|| eyre::eyre!("manifest has no {} layer", MODEL_LAYER))
+    }
+
+    /// The child to pull: infr reads GGUF, so a list that also carries an MLX/safetensors variant
+    /// must not resolve to it. A list that declares no formats keeps its own order.
+    fn child(&self) -> Result<&ManifestRef> {
+        ensure!(!self.manifests.is_empty(), "the manifest list is empty");
+        Ok(self
+            .manifests
+            .iter()
+            .find(|child| {
+                child
+                    .format
+                    .as_deref()
+                    .is_none_or(|format| format == "gguf")
+            })
+            .unwrap_or(&self.manifests[0]))
     }
 }
 
@@ -501,11 +520,10 @@ struct Endpoint {
 }
 
 impl Endpoint {
-    fn manifest_url(&self, reference: &Reference, digest: Option<&str>) -> String {
-        let reference_part = digest.unwrap_or(&reference.tag);
+    fn manifest_url(&self, reference: &Reference) -> String {
         format!(
             "{}/v2/{}/{}/manifests/{}",
-            self.base, reference.namespace, reference.name, reference_part
+            self.base, reference.namespace, reference.name, reference.tag
         )
     }
 
@@ -693,13 +711,12 @@ impl Registry {
         mut progress: F,
     ) -> Result<PathBuf> {
         tracing::info!(reference = %reference, "pulling manifest");
-        let (manifest, raw, endpoint) = self.fetch_manifest(reference, None).await?;
+        let (manifest, raw, endpoint) = self.fetch_manifest(reference).await?;
         let (manifest, raw) = if manifest.media_type == MANIFEST_LIST {
-            let child = manifest
-                .manifests
-                .first()
-                .ok_or_else(|| eyre::eyre!("{reference} has an empty manifest list"))?;
-            let url = endpoint.manifest_url(reference, Some(&child.digest));
+            let child = manifest.child()?;
+            // A child manifest is content-addressed, so the registry serves it from the blob
+            // endpoint; the manifests path only knows tags and answers 404 for the digest.
+            let url = endpoint.blob_url(reference, &child.digest);
             self.get_manifest(&url, endpoint.token.as_deref())
                 .await
                 .wrap_err_with(|| format!("fetch child manifest for {reference}"))?
@@ -741,14 +758,10 @@ impl Registry {
         Ok(blob)
     }
 
-    async fn fetch_manifest(
-        &self,
-        reference: &Reference,
-        digest: Option<&str>,
-    ) -> Result<(Manifest, Vec<u8>, Endpoint)> {
+    async fn fetch_manifest(&self, reference: &Reference) -> Result<(Manifest, Vec<u8>, Endpoint)> {
         let mut last = None;
         for endpoint in self.endpoints(reference) {
-            let url = endpoint.manifest_url(reference, digest);
+            let url = endpoint.manifest_url(reference);
             match self.get_manifest(&url, endpoint.token.as_deref()).await {
                 Ok((manifest, raw)) => return Ok((manifest, raw, endpoint)),
                 Err(err) => last = Some(err),
@@ -870,6 +883,7 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
 
     #[tokio::test]
     async fn local_ollama_blob_uses_the_sha256_of_its_manifest() {
@@ -1100,6 +1114,85 @@ mod tests {
         }"#;
         let manifest: Manifest = serde_json::from_str(raw).unwrap();
         assert_eq!(manifest.model_layer().unwrap().digest, "sha256:bb");
+    }
+
+    #[test]
+    fn the_child_of_a_manifest_list_prefers_a_gguf_variant() {
+        let raw = format!(
+            r#"{{
+                "mediaType": "{MANIFEST_LIST}",
+                "manifests": [
+                    {{"mediaType": "{MANIFEST_ACCEPT}", "digest": "sha256:mlx", "format": "safetensors"}},
+                    {{"mediaType": "{MANIFEST_ACCEPT}", "digest": "sha256:gguf", "format": "gguf"}}
+                ]
+            }}"#
+        );
+        let manifest: Manifest = serde_json::from_str(&raw).unwrap();
+        assert_eq!(manifest.child().unwrap().digest, "sha256:gguf");
+    }
+
+    /// registry.ollama.ai answers a child manifest from the blob endpoint, because a child is
+    /// content-addressed: the manifests path only knows tags and 404s for the digest.
+    #[tokio::test]
+    async fn a_manifest_list_pulls_the_child_manifest_from_the_blob_endpoint() {
+        use axum::Router;
+        use axum::extract::Path as AxumPath;
+        use axum::routing::get;
+
+        let model = b"embedding model bytes".to_vec();
+        let model_digest = format!("sha256:{}", sha256_hex(&model));
+        let child = format!(
+            "{{\"mediaType\":\"{MANIFEST_ACCEPT}\",\"layers\":[{{\"mediaType\":\"{MODEL_LAYER}\",\"digest\":\"{model_digest}\",\"size\":{}}}]}}",
+            model.len()
+        );
+        let child_digest = format!("sha256:{}", sha256_hex(child.as_bytes()));
+        let list = format!(
+            "{{\"mediaType\":\"{MANIFEST_LIST}\",\"manifests\":[\
+             {{\"digest\":\"sha256:mlx\",\"format\":\"safetensors\"}},\
+             {{\"digest\":\"{child_digest}\",\"format\":\"gguf\"}}]}}"
+        );
+
+        let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorder = Arc::clone(&asked);
+        let model_clone = model.clone();
+        let digest_clone = model_digest.clone();
+        let router = Router::new()
+            .route(
+                "/v2/library/demo/manifests/latest",
+                get(move || {
+                    let list = list.clone();
+                    async move { list }
+                }),
+            )
+            .route(
+                "/v2/library/demo/blobs/{digest}",
+                get(move |AxumPath(digest): AxumPath<String>| {
+                    let recorder = Arc::clone(&recorder);
+                    let child = child.clone();
+                    let model = model_clone.clone();
+                    let model_digest = digest_clone.clone();
+                    async move {
+                        recorder.lock().unwrap().push(digest.clone());
+                        if digest == model_digest {
+                            model
+                        } else {
+                            child.into_bytes()
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path().join("cache"), Vec::new(), Vec::new()).unwrap();
+        let reference = Reference::parse(&format!("http://{addr}/library/demo:latest")).unwrap();
+        let path = registry.pull(&reference).await.unwrap();
+
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), model);
+        let asked = asked.lock().unwrap().clone();
+        assert_eq!(asked, vec![child_digest, model_digest]);
     }
 
     #[test]
