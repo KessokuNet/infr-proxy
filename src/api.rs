@@ -131,6 +131,7 @@ pub fn router(slot: Arc<Slot>) -> Router {
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat))
         .route("/v1/completions", post(completions))
+        .route("/v1/embeddings", post(embeddings))
         .route("/registry/model-path", get(model_path))
         .route("/api/version", get(version))
         .route("/api/tags", get(tags))
@@ -182,6 +183,7 @@ fn route_label(path: &str) -> &'static str {
         "/v1/models" => "/v1/models",
         "/v1/chat/completions" => "/v1/chat/completions",
         "/v1/completions" => "/v1/completions",
+        "/v1/embeddings" => "/v1/embeddings",
         "/registry/model-path" => "/registry/model-path",
         "/api/version" => "/api/version",
         "/api/tags" => "/api/tags",
@@ -645,7 +647,7 @@ async fn models(State(state): State<AppState>) -> Json<ModelList> {
 }
 
 #[derive(Deserialize)]
-struct ChatRequest {
+struct OpenAiRequest {
     model: Option<String>,
     #[serde(default)]
     stream: bool,
@@ -667,13 +669,21 @@ async fn completions(
     forward_openai(&state, headers, body, "/v1/completions").await
 }
 
+async fn embeddings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    forward_openai(&state, headers, body, "/v1/embeddings").await
+}
+
 async fn forward_openai(
     state: &AppState,
     headers: HeaderMap,
     body: Bytes,
     endpoint: &'static str,
 ) -> Result<Response, ApiError> {
-    let request: ChatRequest = serde_json::from_slice(&body)
+    let request: OpenAiRequest = serde_json::from_slice(&body)
         .map_err(|err| ApiError::bad_request(format!("invalid JSON body: {err}")))?;
     let id = request
         .model
@@ -1763,6 +1773,46 @@ mod tests {
                 assert_eq!(body["stream_options"]["include_usage"], true);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn embedding_requests_reach_the_infr_embeddings_route() {
+        let captured = Arc::new(std::sync::Mutex::new(None));
+        let recorder = Arc::clone(&captured);
+        let proxy = Proxy::start(Router::new().route(
+            "/v1/embeddings",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let recorder = Arc::clone(&recorder);
+                async move {
+                    *recorder.lock().unwrap() = Some(body);
+                    Json(json!({
+                        "object": "list",
+                        "data": [{ "object": "embedding", "index": 0, "embedding": [0.25, 0.5] }],
+                        "model": "test:model",
+                        "usage": { "prompt_tokens": 3, "total_tokens": 3 },
+                    }))
+                }
+            }),
+        ))
+        .await;
+
+        let response = reqwest::Client::new()
+            .post(format!("http://{}/v1/embeddings", proxy.addr))
+            .json(&json!({
+                "model": "test:model",
+                "input": ["hello", "world"],
+                "dimensions": 2,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let reply: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(reply["data"][0]["embedding"], json!([0.25, 0.5]));
+
+        let forwarded = captured.lock().unwrap().clone().unwrap();
+        assert_eq!(forwarded["input"], json!(["hello", "world"]));
+        assert_eq!(forwarded["dimensions"], 2);
     }
 
     #[tokio::test]

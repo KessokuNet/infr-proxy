@@ -131,7 +131,8 @@ Implemented: `HEAD /` (the CLI's connectivity probe), `GET /api/version`,
 progress), `DELETE /api/delete`, `POST /api/chat`, `POST /api/generate`,
 `GET /v1/models`,
 `POST /v1/chat/completions` (JSON and SSE passthrough),
-`POST /v1/completions` (passthrough), and `GET /registry/model-path`.
+`POST /v1/completions` (passthrough), `POST /v1/embeddings` (passthrough), and
+`GET /registry/model-path`.
 
 `/api/ps` reports the loaded instance's `context_length` (infr's
 `ctx_per_slot`, so with `--parallel` it is the per-request window).
