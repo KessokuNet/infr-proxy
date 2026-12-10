@@ -793,6 +793,8 @@ struct OllamaGenerateRequest {
     prompt: Option<String>,
     system: Option<String>,
     #[serde(default)]
+    raw: bool,
+    #[serde(default)]
     stream: bool,
     options: Option<serde_json::Value>,
 }
@@ -807,7 +809,7 @@ async fn ollama_chat(
     run_ollama(
         &state,
         &id,
-        request.messages,
+        OllamaInput::Chat(request.messages),
         request.options,
         request.tools,
         request.stream,
@@ -823,18 +825,22 @@ async fn ollama_generate(
     let id = request
         .model
         .ok_or_else(|| OllamaError::bad_request("model is required"))?;
-    let mut messages = Vec::new();
-    if let Some(system) = request.system {
-        messages.push(json!({ "role": "system", "content": system }));
-    }
-    messages.push(json!({
-        "role": "user",
-        "content": request.prompt.unwrap_or_default(),
-    }));
+    let prompt = request.prompt.unwrap_or_default();
+    let input = if request.raw {
+        // The client has already formatted the prompt, including any FIM tokens.
+        OllamaInput::Completion(prompt)
+    } else {
+        let mut messages = Vec::new();
+        if let Some(system) = request.system {
+            messages.push(json!({ "role": "system", "content": system }));
+        }
+        messages.push(json!({ "role": "user", "content": prompt }));
+        OllamaInput::Chat(messages)
+    };
     run_ollama(
         &state,
         &id,
-        messages,
+        input,
         request.options,
         None,
         request.stream,
@@ -843,10 +849,15 @@ async fn ollama_generate(
     .await
 }
 
+enum OllamaInput {
+    Chat(Vec<serde_json::Value>),
+    Completion(String),
+}
+
 async fn run_ollama(
     state: &AppState,
     id: &str,
-    messages: Vec<serde_json::Value>,
+    input: OllamaInput,
     options: Option<serde_json::Value>,
     tools: Option<Vec<serde_json::Value>>,
     stream: bool,
@@ -863,11 +874,17 @@ async fn run_ollama(
         "/api/chat"
     };
 
-    let mut body = json!({
-        "model": model.id,
-        "messages": openai_messages(messages),
-        "stream": stream,
-    });
+    let mut body = json!({ "model": model.id, "stream": stream });
+    let url = match input {
+        OllamaInput::Chat(messages) => {
+            body["messages"] = json!(openai_messages(messages));
+            "http://localhost/v1/chat/completions"
+        }
+        OllamaInput::Completion(prompt) => {
+            body["prompt"] = json!(prompt);
+            "http://localhost/v1/completions"
+        }
+    };
     if let Some(tools) = tools.filter(|tools| !tools.is_empty()) {
         body["tools"] = json!(tools);
     }
@@ -910,7 +927,6 @@ async fn run_ollama(
         .unix_client(&running.socket)
         .await
         .map_err(|err| OllamaError::backend(format!("connect to {}: {err}", running.id)))?;
-    let url = "http://localhost/v1/chat/completions";
     tracing::debug!(model = %model.id, socket = %running.socket.display(), "ollama: forwarding");
     let upstream_span = tracing::info_span!(
         parent: meter.span(),
@@ -964,7 +980,10 @@ async fn run_ollama(
         meter.observe_event(&reply);
         let usage = Usage::from_json(&reply);
         let choice = &reply["choices"][0];
-        let content = choice["message"]["content"].as_str().unwrap_or_default();
+        let content = choice["text"]
+            .as_str()
+            .or_else(|| choice["message"]["content"].as_str())
+            .unwrap_or_default();
         let tool_calls = if generate {
             None
         } else {
@@ -1077,7 +1096,10 @@ async fn stream_ollama(
                     tool_calls_sent = true;
                 }
             }
-            if let Some(content) = value["choices"][0]["delta"]["content"].as_str()
+            let choice = &value["choices"][0];
+            if let Some(content) = choice["text"]
+                .as_str()
+                .or_else(|| choice["delta"]["content"].as_str())
                 && !content.is_empty()
                 && tx.send(ollama_chunk(&id, content, generate)).await.is_err()
             {
@@ -1641,6 +1663,158 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.text().await.unwrap(), "completion backend");
+    }
+
+    #[tokio::test]
+    async fn raw_generate_preserves_fim_prompts_and_translates_completions() {
+        let prompt = "<fim_prefix>fn café() {\n<fim_suffix>\n}\n<fim_middle>";
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&captured);
+        // No chat route: accidentally applying a template must fail this test.
+        let proxy = Proxy::start(Router::new().route(
+            "/v1/completions",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let recorder = Arc::clone(&recorder);
+                async move {
+                    let stream = body["stream"] == true;
+                    recorder.lock().unwrap().push(body);
+                    let usage = json!({ "prompt_tokens": 12, "completion_tokens": 8 });
+                    if stream {
+                        let events = [
+                            json!({ "choices": [{ "text": "    " }] }),
+                            json!({ "choices": [{ "text": "42", "finish_reason": "length" }] }),
+                            json!({ "choices": [], "usage": usage }),
+                        ];
+                        let mut sse = String::new();
+                        for event in events {
+                            sse.push_str(&format!("data: {event}\n\n"));
+                        }
+                        sse.push_str("data: [DONE]\n\n");
+                        ([(CONTENT_TYPE, "text/event-stream")], sse).into_response()
+                    } else {
+                        Json(json!({
+                            "choices": [{ "text": "    42", "finish_reason": "length" }],
+                            "usage": usage,
+                        }))
+                        .into_response()
+                    }
+                }
+            }),
+        ))
+        .await;
+
+        for stream in [false, true] {
+            let response = reqwest::Client::new()
+                .post(format!("http://{}/api/generate", proxy.addr))
+                .json(&json!({
+                    "model": "test:model",
+                    "prompt": prompt,
+                    "system": "must not be added in raw mode",
+                    "raw": true,
+                    "stream": stream,
+                    "options": { "num_predict": 64, "temperature": 0.2, "stop": ["<fim_end>"] },
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            let content_type = response.headers()[CONTENT_TYPE].to_str().unwrap();
+            assert_eq!(
+                content_type,
+                if stream {
+                    "application/x-ndjson"
+                } else {
+                    "application/json"
+                }
+            );
+            let text = response.text().await.unwrap();
+            let chunks: Vec<serde_json::Value> = text
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let content: String = chunks
+                .iter()
+                .map(|chunk| chunk["response"].as_str().unwrap())
+                .collect();
+            assert_eq!(content, "    42");
+            let final_chunk = chunks.last().unwrap();
+            assert_eq!(final_chunk["done"], true);
+            assert_eq!(final_chunk["done_reason"], "length");
+            assert_eq!(final_chunk["prompt_eval_count"], 12);
+            assert_eq!(final_chunk["eval_count"], 8);
+            assert!(chunks.iter().all(|chunk| chunk.get("message").is_none()));
+            if stream {
+                assert_eq!(chunks.len(), 3);
+                assert_eq!(chunks[0]["done"], false);
+                assert_eq!(chunks[1]["done"], false);
+            }
+        }
+
+        let sent = captured.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        for (body, stream) in sent.iter().zip([false, true]) {
+            assert_eq!(body["prompt"], prompt);
+            assert!(body.get("messages").is_none());
+            assert!(body.get("system").is_none());
+            assert_eq!(body["max_tokens"], 64);
+            assert_eq!(body["temperature"], 0.2);
+            assert_eq!(body["stop"], json!(["<fim_end>"]));
+            assert_eq!(body["stream"], stream);
+            if stream {
+                assert_eq!(body["stream_options"]["include_usage"], true);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn non_raw_generate_keeps_chat_template_behavior() {
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&captured);
+        let proxy = Proxy::start(Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let recorder = Arc::clone(&recorder);
+                async move {
+                    recorder.lock().unwrap().push(body);
+                    Json(json!({ "choices": [{
+                        "message": { "content": "hello" },
+                        "finish_reason": "stop",
+                    }] }))
+                }
+            }),
+        ))
+        .await;
+
+        for raw in [None, Some(false)] {
+            let mut request = json!({
+                "model": "test:model", "prompt": "hi", "system": "be brief", "stream": false,
+            });
+            if let Some(raw) = raw {
+                request["raw"] = json!(raw);
+            }
+            let response = reqwest::Client::new()
+                .post(format!("http://{}/api/generate", proxy.addr))
+                .json(&request)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            let reply: serde_json::Value = response.json().await.unwrap();
+            assert_eq!(reply["response"], "hello");
+            assert_eq!(reply["done"], true);
+        }
+        let sent = captured.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        for body in sent.iter() {
+            assert_eq!(
+                body["messages"],
+                json!([
+                    { "role": "system", "content": "be brief" },
+                    { "role": "user", "content": "hi" },
+                ])
+            );
+            assert!(body.get("prompt").is_none());
+        }
     }
 
     #[tokio::test]

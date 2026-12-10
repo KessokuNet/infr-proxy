@@ -152,7 +152,12 @@ The Ollama chat paths translate infr's OpenAI SSE into Ollama's NDJSON, so
 no id) and `tool_name` tool results are converted to OpenAI's id/string form on
 the way in, and infr's streamed `tool_calls` deltas are reassembled into one
 Ollama chunk with parsed arguments on the way out. `/api/generate` takes no
-tools, matching Ollama.
+tools, matching Ollama. With `raw: true`, it forwards the prompt unchanged to
+infr's `/v1/completions`, bypassing chat templates. This supports clients such
+as Zed that embed FIM tokens in the prompt, including completion models without
+a chat template. Raw mode ignores `system`; without `raw: true`, generation
+continues to use chat messages and the model's embedded chat template. Both
+paths translate JSON and streamed SSE replies into Ollama responses.
 `ollama list`, `ps`, `show`, `pull`, `run` and `rm` were all exercised against a
 live infr instance. A delete stops the resident unit, removes the manifest and
 then every blob no other tag references, the way Ollama prunes its own store. A
