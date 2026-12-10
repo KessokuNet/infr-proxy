@@ -8,7 +8,8 @@ After=infr@%i.socket
 Type=exec
 EnvironmentFile=-%t/infr/%i.env
 ExecStart=%h/.local/bin/infr serve ${INFR_MODEL}
-Environment=INFR_SERVE_IDLE_SECS=300
+# The proxy owns model expiry; infr must not stop independently.
+Environment=INFR_SERVE_IDLE_SECS=0
 Restart=no
 SuccessExitStatus=143
 

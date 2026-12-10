@@ -1,5 +1,7 @@
 listen = "127.0.0.1:11435"
 queue_timeout_secs = 240
+# Unload after the last request (including a stream) finishes.
+idle_timeout_secs = 300
 load_timeout_secs = 120
 poll_interval_ms = 250
 max_model_size = "8GiB"

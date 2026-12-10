@@ -84,6 +84,7 @@ async fn serve(
     }
     let listen = listen.unwrap_or(config.listen);
     let slot = Arc::new(Slot::new(config).await?);
+    slot.manage_idle();
     let listener = tokio::net::TcpListener::bind(listen).await?;
     tracing::info!(addr = %listener.local_addr()?, "infr-proxy listening");
     axum::serve(listener, api::router(Arc::clone(&slot)))

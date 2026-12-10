@@ -93,9 +93,20 @@ mirrors = ["https://mirror.example"]  # tried in order when the primary fails
 
 Only one model is resident at a time. A request for a different model marks the
 active one draining, waits for its in-flight requests to finish, stops the unit,
-and only then starts the replacement. `INFR_SERVE_IDLE_SECS` on the unit handles
-the idle exit; the proxy restarts a model that exited under it on the next
+and only then starts the replacement. The proxy also owns idle expiry:
+`idle_timeout_secs` (default 300) starts when the last in-flight request finishes,
+including the last chunk of a streamed reply. Another request resets the timer.
+Expiry takes the same switch lock as model handover and never stops a model with
+an active lease. The proxy restarts a model that exited under it on the next
 request.
+
+`/api/ps` reports this fixed idle deadline as `expires_at`; polling does not
+extend it. While a request is running, the timestamp is a projection of the
+configured timeout from now, since the actual countdown starts at completion.
+A proxy restart gives an adopted model a fresh idle window. Per-instance env
+files set `INFR_SERVE_IDLE_SECS=0`, disabling independent backend expiry on new
+starts even with an older installed unit template. An already-running backend
+keeps its original environment until the next model restart.
 
 A proxy restart does not evict the model. The new process lists active `infr@`
 units, matches the unit's env file back to a model, and adopts it as the

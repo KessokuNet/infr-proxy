@@ -200,7 +200,7 @@ impl Systemd {
         let dir = self.runtime_dir.join("infr");
         let path = dir.join(format!("{}.env", model.instance));
         let body = format!(
-            "INFR_MODEL={}\nINFR_SOCKET={}\n",
+            "INFR_MODEL={}\nINFR_SOCKET={}\nINFR_SERVE_IDLE_SECS=0\n",
             model.source,
             model.socket.display()
         );

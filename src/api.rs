@@ -562,7 +562,7 @@ async fn delete_model(
 
 async fn ps(State(state): State<AppState>) -> Json<PsResponse> {
     let mut entries = Vec::new();
-    if let Some(id) = state.slot.resident().await
+    if let Some((id, expires_at)) = state.slot.resident_expiry().await
         && let Ok(model) = state.slot.model(&id).await
     {
         let size = tokio::fs::metadata(&model.source)
@@ -575,9 +575,7 @@ async fn ps(State(state): State<AppState>) -> Json<PsResponse> {
             model: model.id.clone(),
             size,
             digest: model.digest.clone(),
-            expires_at: (OffsetDateTime::now_utc() + time::Duration::minutes(5))
-                .format(&Rfc3339)
-                .unwrap_or_default(),
+            expires_at: expires_at.format(&Rfc3339).unwrap_or_default(),
             context_length: context_length(&state, &model.id, &model.socket).await,
             details: details(&metadata),
         });
@@ -1549,6 +1547,7 @@ mod tests {
             let config = Config {
                 listen: "127.0.0.1:0".parse().unwrap(),
                 queue_timeout_secs: 5,
+                idle_timeout_secs: 300,
                 load_timeout_secs: 1,
                 poll_interval_ms: 10,
                 cache_dir: Some(dir.path().join("cache")),
@@ -1839,6 +1838,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ps["models"][0]["context_length"], 32768);
+        let polled: serde_json::Value = reqwest::Client::new()
+            .get(format!("http://{}/api/ps", proxy.addr))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            polled["models"][0]["expires_at"],
+            ps["models"][0]["expires_at"]
+        );
 
         let models: serde_json::Value = reqwest::Client::new()
             .get(format!("http://{}/v1/models", proxy.addr))

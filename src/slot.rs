@@ -1,18 +1,39 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use eyre::Result;
 use sha2::{Digest, Sha256};
+use time::OffsetDateTime;
 use tokio::sync::{Mutex, Notify};
 
 use crate::config::{Config, Model};
 use crate::host::ModelHost;
 use crate::registry::{Reference, Registry};
 use crate::systemd::Systemd;
+
+struct Activity {
+    inflight: usize,
+    idle_since: tokio::time::Instant,
+    expires_at: OffsetDateTime,
+}
+
+impl Activity {
+    fn new(timeout: Duration) -> Self {
+        Self {
+            inflight: 0,
+            idle_since: tokio::time::Instant::now(),
+            expires_at: OffsetDateTime::now_utc() + timeout,
+        }
+    }
+
+    fn reset_idle(&mut self, timeout: Duration) {
+        self.idle_since = tokio::time::Instant::now();
+        self.expires_at = OffsetDateTime::now_utc() + timeout;
+    }
+}
 
 #[derive(Debug)]
 pub enum SlotError {
@@ -74,8 +95,10 @@ pub struct Slot {
     socket_dir: PathBuf,
     max_model_size: Option<u64>,
     phase: Mutex<Phase>,
-    inflight: AtomicUsize,
-    notify: Notify,
+    // Synchronous so Lease::drop can arm expiry without spawning another task.
+    activity: StdMutex<Activity>,
+    idle_timeout: Duration,
+    notify: Arc<Notify>,
     switch: Mutex<()>,
     queue_timeout: Duration,
 }
@@ -154,8 +177,9 @@ impl Slot {
             socket_dir,
             max_model_size: config.max_model_size.map(|size| size.as_u64()),
             phase: Mutex::new(Phase::Idle),
-            inflight: AtomicUsize::new(0),
-            notify: Notify::new(),
+            activity: StdMutex::new(Activity::new(Duration::from_secs(config.idle_timeout_secs))),
+            idle_timeout: Duration::from_secs(config.idle_timeout_secs),
+            notify: Arc::new(Notify::new()),
             switch: Mutex::new(()),
             queue_timeout: Duration::from_secs(config.queue_timeout_secs),
         };
@@ -210,6 +234,10 @@ impl Slot {
                 "adopted the running model"
             );
             *self.phase.lock().await = Phase::Running(model);
+            self.activity
+                .lock()
+                .expect("activity lock poisoned")
+                .reset_idle(self.idle_timeout);
         }
 
         for unit in &running {
@@ -351,6 +379,103 @@ impl Slot {
         }
     }
 
+    /// The fixed deadline while idle; while busy, expiry cannot start until completion.
+    pub async fn resident_expiry(&self) -> Option<(String, OffsetDateTime)> {
+        let phase = self.phase.lock().await;
+        let model = match &*phase {
+            Phase::Running(model) | Phase::Draining(model) => model,
+            _ => return None,
+        };
+        let activity = self.activity.lock().expect("activity lock poisoned");
+        let expiry = if activity.inflight == 0 {
+            activity.expires_at
+        } else {
+            OffsetDateTime::now_utc() + self.idle_timeout
+        };
+        Some((model.id.clone(), expiry))
+    }
+
+    /// One weakly-owned timer for the slot, including a model adopted at startup.
+    pub fn manage_idle(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                let Some(slot) = weak.upgrade() else { return };
+                let notified = Arc::clone(&slot.notify).notified_owned();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let deadline = {
+                    let phase = slot.phase.lock().await;
+                    let activity = slot.activity.lock().expect("activity lock poisoned");
+                    if matches!(&*phase, Phase::Running(_) | Phase::Draining(_))
+                        && activity.inflight == 0
+                    {
+                        Some(activity.idle_since + slot.idle_timeout)
+                    } else {
+                        None
+                    }
+                };
+                drop(slot);
+                match deadline {
+                    Some(deadline) => tokio::select! {
+                        _ = notified => continue,
+                        _ = tokio::time::sleep_until(deadline) => {}
+                    },
+                    None => {
+                        notified.await;
+                        continue;
+                    }
+                }
+                let Some(slot) = weak.upgrade() else { return };
+                slot.expire_idle().await;
+            }
+        });
+    }
+
+    async fn expire_idle(&self) {
+        // Queued switches win this lock; recheck after they have finished.
+        let _switch = self.switch.lock().await;
+        let model = {
+            let mut phase = self.phase.lock().await;
+            let activity = self.activity.lock().expect("activity lock poisoned");
+            let model = match &*phase {
+                Phase::Running(model) | Phase::Draining(model) => model,
+                _ => return,
+            };
+            if activity.inflight != 0 || activity.idle_since.elapsed() < self.idle_timeout {
+                return;
+            }
+            let model = model.clone();
+            *phase = Phase::Starting;
+            model
+        };
+        tracing::info!(model = %model.id, "stopping the idle resident model");
+        let result = self.host.stop(&model).await;
+        let mut phase = self.phase.lock().await;
+        match result {
+            Ok(()) => *phase = Phase::Idle,
+            Err(err) => {
+                tracing::warn!(model = %model.id, error = %err, "could not stop the idle model; will retry");
+                self.activity
+                    .lock()
+                    .expect("activity lock poisoned")
+                    .reset_idle(self.idle_timeout);
+                *phase = Phase::Running(model);
+            }
+        }
+        drop(phase);
+        self.notify.notify_waiters();
+    }
+
+    /// Must be called while holding the phase lock (or the switch lock after loading).
+    fn reserve(&self) {
+        self.activity
+            .lock()
+            .expect("activity lock poisoned")
+            .inflight += 1;
+        self.notify.notify_waiters();
+    }
+
     /// Stop the unit of a model that is going away, without waiting for its
     /// in-flight requests: the file they read is about to disappear.
     pub async fn evict(&self, id: &str) -> Result<(), SlotError> {
@@ -409,7 +534,7 @@ impl Slot {
                         "slot: switching"
                     );
                     self.switch_to(model.clone(), previous).await?;
-                    self.inflight.fetch_add(1, Ordering::SeqCst);
+                    self.reserve();
                     self.notify.notify_waiters();
                     return Ok((model, self.lease()));
                 }
@@ -474,7 +599,7 @@ impl Slot {
         }
         let phase = self.phase.lock().await;
         if matches!(&*phase, Phase::Running(current) if current.id == model.id) {
-            self.inflight.fetch_add(1, Ordering::SeqCst);
+            self.reserve();
             Some(running)
         } else {
             None
@@ -483,10 +608,15 @@ impl Slot {
 
     async fn next_action(&self, model: &Model) -> Action {
         let mut phase = self.phase.lock().await;
-        let empty = self.inflight.load(Ordering::SeqCst) == 0;
+        let empty = self
+            .activity
+            .lock()
+            .expect("activity lock poisoned")
+            .inflight
+            == 0;
         match phase.clone() {
             Phase::Running(current) if current.id == model.id => {
-                self.inflight.fetch_add(1, Ordering::SeqCst);
+                self.reserve();
                 Action::Leased(current)
             }
             Phase::Running(current) if empty => {
@@ -495,6 +625,7 @@ impl Slot {
             }
             Phase::Running(current) => {
                 *phase = Phase::Draining(current);
+                self.notify.notify_waiters();
                 Action::Wait
             }
             Phase::Draining(current) if empty => {
@@ -521,7 +652,13 @@ impl Slot {
             let result = slot.hand_over(&model, previous.as_ref()).await;
             let mut phase = slot.phase.lock().await;
             match &result {
-                Ok(()) => *phase = Phase::Running(model.clone()),
+                Ok(()) => {
+                    slot.activity
+                        .lock()
+                        .expect("activity lock poisoned")
+                        .reset_idle(slot.idle_timeout);
+                    *phase = Phase::Running(model.clone());
+                }
                 Err(_) => *phase = Phase::Idle,
             }
             drop(phase);
@@ -561,7 +698,10 @@ pub struct Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        if self.slot.inflight.fetch_sub(1, Ordering::SeqCst) == 1 {
+        let mut activity = self.slot.activity.lock().expect("activity lock poisoned");
+        activity.inflight -= 1;
+        if activity.inflight == 0 {
+            activity.reset_idle(self.slot.idle_timeout);
             self.slot.notify.notify_waiters();
         }
     }
@@ -615,6 +755,7 @@ mod tests {
         calls: StdMutex<Vec<String>>,
         running: StdMutex<Vec<RunningModel>>,
         start_delay: StdMutex<Duration>,
+        stop_failures: StdMutex<usize>,
     }
 
     impl FakeHost {
@@ -649,6 +790,11 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("stop {}", model.id));
+            let mut failures = self.stop_failures.lock().unwrap();
+            if *failures > 0 {
+                *failures -= 1;
+                eyre::bail!("simulated stop failure");
+            }
             self.active.lock().unwrap().remove(&model.id);
             Ok(())
         }
@@ -689,6 +835,7 @@ mod tests {
         Config {
             listen: "127.0.0.1:0".parse().unwrap(),
             queue_timeout_secs: 5,
+            idle_timeout_secs: 300,
             load_timeout_secs: 1,
             poll_interval_ms: 10,
             cache_dir: Some(dir.to_path_buf()),
@@ -705,6 +852,171 @@ mod tests {
             cache_dir: Some(dir.to_path_buf()),
             ..Config::default()
         }
+    }
+
+    async fn idle_slot() -> (tempfile::TempDir, Arc<Slot>, Arc<FakeHost>) {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(FakeHost::default());
+        let mut config = config(dir.path());
+        config.idle_timeout_secs = 10;
+        let slot = Arc::new(
+            Slot::with_host(config, host.clone(), dir.path().to_path_buf())
+                .await
+                .unwrap(),
+        );
+        (dir, slot, host)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_expiry_is_fixed_and_stops_then_reloads_the_model() {
+        let (_dir, slot, host) = idle_slot().await;
+        drop(slot.acquire("a").await.unwrap());
+        let expiry = slot.resident_expiry().await.unwrap().1;
+        tokio::time::advance(Duration::from_secs(9)).await;
+        assert_eq!(slot.resident_expiry().await.unwrap().1, expiry);
+        slot.expire_idle().await;
+        assert_eq!(host.calls(), vec!["start a"]);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        slot.expire_idle().await;
+        assert_eq!(host.calls(), vec!["start a", "stop a"]);
+        assert_eq!(slot.resident_expiry().await, None);
+        drop(slot.acquire("a").await.unwrap());
+        assert_eq!(host.calls(), vec!["start a", "stop a", "start a"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_countdown_starts_only_after_the_last_lease_finishes() {
+        let (_dir, slot, host) = idle_slot().await;
+        let first = slot.acquire("a").await.unwrap();
+        let second = slot.acquire("a").await.unwrap();
+        tokio::time::advance(Duration::from_secs(20)).await;
+        slot.expire_idle().await;
+        drop(first);
+        slot.expire_idle().await;
+        assert_eq!(host.calls(), vec!["start a"]);
+        drop(second);
+        tokio::time::advance(Duration::from_secs(9)).await;
+        slot.expire_idle().await;
+        assert_eq!(host.calls(), vec!["start a"]);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        slot.expire_idle().await;
+        assert_eq!(host.calls(), vec!["start a", "stop a"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn another_request_resets_the_idle_deadline() {
+        let (_dir, slot, host) = idle_slot().await;
+        drop(slot.acquire("a").await.unwrap());
+        tokio::time::advance(Duration::from_secs(7)).await;
+        drop(slot.acquire("a").await.unwrap());
+        tokio::time::advance(Duration::from_secs(3)).await;
+        slot.expire_idle().await;
+        assert_eq!(host.calls(), vec!["start a"]);
+        tokio::time::advance(Duration::from_secs(7)).await;
+        slot.expire_idle().await;
+        assert_eq!(host.calls(), vec!["start a", "stop a"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_idle_manager_wakes_when_a_request_finishes() {
+        let (_dir, slot, host) = idle_slot().await;
+        slot.manage_idle();
+        let lease = slot.acquire("a").await.unwrap();
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(20)).await;
+        assert_eq!(host.calls(), vec!["start a"]);
+        drop(lease);
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(10)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(host.calls(), vec!["start a", "stop a"]);
+        assert_eq!(slot.resident().await, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_stop_failure_preserves_the_model_and_retries_later() {
+        let (_dir, slot, host) = idle_slot().await;
+        drop(slot.acquire("a").await.unwrap());
+        *host.stop_failures.lock().unwrap() = 1;
+        tokio::time::advance(Duration::from_secs(10)).await;
+        slot.expire_idle().await;
+        assert_eq!(slot.resident().await.as_deref(), Some("a"));
+        slot.expire_idle().await;
+        assert_eq!(host.calls(), vec!["start a", "stop a"]);
+        tokio::time::advance(Duration::from_secs(10)).await;
+        slot.expire_idle().await;
+        assert_eq!(slot.resident().await, None);
+        assert_eq!(host.calls(), vec!["start a", "stop a", "stop a"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_expiry_waits_for_a_queued_model_switch() {
+        let (_dir, slot, host) = idle_slot().await;
+        let lease = slot.acquire("a").await.unwrap();
+        let draining = slot.notify.notified();
+        tokio::pin!(draining);
+        draining.as_mut().enable();
+        let waiting = {
+            let slot = Arc::clone(&slot);
+            tokio::spawn(async move { slot.acquire("b").await })
+        };
+        draining.await;
+        let expiry = {
+            let slot = Arc::clone(&slot);
+            tokio::spawn(async move { slot.expire_idle().await })
+        };
+        drop(lease);
+        let lease = waiting.await.unwrap().unwrap();
+        expiry.await.unwrap();
+        assert_eq!(host.calls(), vec!["start a", "stop a", "start b"]);
+        assert_eq!(slot.resident().await.as_deref(), Some("b"));
+        drop(lease);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_drain_can_still_expire_when_idle() {
+        let (_dir, slot, host) = idle_slot().await;
+        let lease = slot.acquire("a").await.unwrap();
+        let draining = slot.notify.notified();
+        tokio::pin!(draining);
+        draining.as_mut().enable();
+        let waiting = {
+            let slot = Arc::clone(&slot);
+            tokio::spawn(async move { slot.acquire("b").await })
+        };
+        draining.await;
+        assert!(matches!(
+            &*slot.phase.lock().await,
+            super::Phase::Draining(_)
+        ));
+        waiting.abort();
+        let _ = waiting.await;
+        drop(lease);
+        tokio::time::advance(Duration::from_secs(10)).await;
+        slot.expire_idle().await;
+        assert_eq!(host.calls(), vec!["start a", "stop a"]);
+        assert_eq!(slot.resident().await, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn adopted_models_get_a_proxy_owned_idle_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(FakeHost::default());
+        let mut config = config(dir.path());
+        config.idle_timeout_secs = 10;
+        host.active.lock().unwrap().insert("a".into());
+        host.run(RunningModel {
+            instance: "a".into(),
+            source: Some(dir.path().join("a.gguf").to_string_lossy().into_owned()),
+            socket: Some(dir.path().join("infr/a.sock")),
+        });
+        let slot = Slot::with_host(config, host.clone(), dir.path().to_path_buf())
+            .await
+            .unwrap();
+        assert!(slot.resident_expiry().await.is_some());
+        tokio::time::advance(Duration::from_secs(10)).await;
+        slot.expire_idle().await;
+        assert_eq!(host.calls(), vec!["stop a"]);
     }
 
     #[tokio::test]

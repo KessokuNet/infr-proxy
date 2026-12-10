@@ -14,6 +14,9 @@ pub struct Config {
     /// Seconds a request waits for the resident model to drain before 503.
     #[serde(default = "default_queue_timeout")]
     pub queue_timeout_secs: u64,
+    /// Seconds to keep a model resident after its last request finishes.
+    #[serde(default = "default_idle_timeout")]
+    pub idle_timeout_secs: u64,
     /// Seconds a started unit has to answer before the request fails.
     #[serde(default = "default_load_timeout")]
     pub load_timeout_secs: u64,
@@ -94,6 +97,7 @@ impl Default for Config {
         Self {
             listen: default_listen(),
             queue_timeout_secs: default_queue_timeout(),
+            idle_timeout_secs: default_idle_timeout(),
             load_timeout_secs: default_load_timeout(),
             poll_interval_ms: default_poll_interval(),
             cache_dir: None,
@@ -146,6 +150,9 @@ impl Config {
     fn validate(&self) -> Result<()> {
         if self.max_model_size.is_some_and(|size| size.as_u64() == 0) {
             bail!("max_model_size must be greater than zero");
+        }
+        if self.idle_timeout_secs == 0 || self.idle_timeout_secs > 31_536_000 {
+            bail!("idle_timeout_secs must be between 1 and 31536000 (one year)");
         }
         let mut ids = HashSet::new();
         let mut instances = HashSet::new();
@@ -208,6 +215,10 @@ impl Config {
         }
         Ok(())
     }
+}
+
+fn default_idle_timeout() -> u64 {
+    300
 }
 
 fn default_path() -> Result<PathBuf> {
@@ -278,6 +289,7 @@ mod tests {
         .unwrap();
         assert_eq!(config.listen, "127.0.0.1:11435".parse().unwrap());
         assert_eq!(config.queue_timeout_secs, 240);
+        assert_eq!(config.idle_timeout_secs, 300);
         assert_eq!(config.models[0].id, "qwen2.5:1.5b");
         assert_eq!(config.models[0].instance, None);
         assert_eq!(config.models[0].source, None);
@@ -285,6 +297,16 @@ mod tests {
             config.max_model_size.map(|size| size.as_u64()),
             Some(8 * 1024 * 1024 * 1024)
         );
+    }
+
+    #[test]
+    fn idle_timeout_is_configurable_and_bounded() {
+        assert_eq!(
+            config("idle_timeout_secs = 60").unwrap().idle_timeout_secs,
+            60
+        );
+        assert!(config("idle_timeout_secs = 0").is_err());
+        assert!(config("idle_timeout_secs = 31536001").is_err());
     }
 
     #[test]
